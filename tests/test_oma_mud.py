@@ -322,6 +322,20 @@ def test_cancel_note_only_cancels_its_meeting():
     assert [i["status"] for i in items] == [CANCELLED, TENTATIVE]
 
 
+def test_cancel_sentence_only_cancels_its_meeting():
+    # One note naming both meetings: each sentence counts only for its own
+    items = parse_snippet(
+        meeting_li(
+            "01-06-27",
+            "The committee meetings are cancelled. The board meeting will "
+            "proceed as scheduled.",
+            "Committee meetings 1 p.m.",
+            "Board meeting 1:45 p.m.",
+        )
+    )
+    assert [i["status"] for i in items] == [CANCELLED, TENTATIVE]
+
+
 def test_unknown_label_is_kept(caplog):
     with caplog.at_level(logging.WARNING):
         items = parse_snippet(
@@ -343,7 +357,42 @@ def test_no_time(caplog):
     assert items[0]["time_notes"] == (
         "Please check the meeting attachment for start time details."
     )
-    assert "No start time for the 2027-01-06 meetings" in caplog.text
+    assert "No start time for the 2027-01-06 Board Meeting" in caplog.text
+
+
+def test_row_without_any_label_or_time(caplog):
+    with caplog.at_level(logging.WARNING):
+        items = parse_snippet(meeting_li("01-06-27", "Details to follow."))
+    assert [(i["title"], i["start"]) for i in items] == [
+        ("Board Meeting", datetime(2027, 1, 6, 0, 0))
+    ]
+    assert "No start time for the 2027-01-06 Board Meeting" in caplog.text
+
+
+def test_untimed_meeting_is_kept(caplog):
+    # An untimed meeting is kept with a time note, isn't put in another
+    # meeting's description, and doesn't set the committees' end
+    with caplog.at_level(logging.WARNING):
+        items = parse_snippet(
+            meeting_li("01-06-27", "Committee meetings 1 p.m.", "Board meeting")
+        )
+    assert [(i["title"], i["start"], i["end"]) for i in items] == [
+        ("Committee Meetings", datetime(2027, 1, 6, 13, 0), None),
+        ("Board Meeting", datetime(2027, 1, 6, 0, 0), None),
+    ]
+    assert items[0]["description"] == ""
+    assert items[0]["time_notes"] == ""
+    assert items[1]["time_notes"] == (
+        "Please check the meeting attachment for start time details."
+    )
+    assert "No start time for the 2027-01-06 Board Meeting" in caplog.text
+
+
+def test_four_and_two_digit_years():
+    # "01-06-2027" must not be read as 2020
+    for date_text in ("01-06-2027", "01-06-27"):
+        items = parse_snippet(meeting_li(date_text, "Board meeting 1 p.m."))
+        assert items[0]["start"] == datetime(2027, 1, 6, 13, 0)
 
 
 def test_no_date_is_skipped(caplog):

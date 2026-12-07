@@ -41,7 +41,8 @@ class OmahaMudSpider(CityScrapersSpider):
     }
     custom_settings = {"FEED_EXPORT_ENCODING": "utf-8"}
 
-    date_re = re.compile(r"(\d{1,2})-(\d{1,2})-(\d{2}|\d{4})")
+    # The 4-digit year is tried first, so "01-06-2027" isn't read as 2020
+    date_re = re.compile(r"(\d{1,2})-(\d{1,2})-(\d{4}|\d{2})(?!\d)")
     # A label followed by its time, e.g. "Committee meetings 1 p.m.",
     # "Board meeting 1:45p.m.", "Public Hearing & Billing Price Book Updates
     # 8:15 a.m.". A line made only of these is a schedule line.
@@ -62,6 +63,7 @@ class OmahaMudSpider(CityScrapersSpider):
     plain_label_re = re.compile(r"^(committee meetings?|board meeting)$", re.I)
     # 11-03-21 has a stray "test" line, placeholder text left on the page
     placeholder_re = re.compile(r"^test$", re.I)
+    sentence_re = re.compile(r"(?<=[.!?])\s+")
     cancel_re = re.compile(r"\bcancel|\bpostpone", re.I)
     video_re = re.compile(r"youtube\.com|youtu\.be", re.I)
 
@@ -142,8 +144,12 @@ class OmahaMudSpider(CityScrapersSpider):
         each meeting with the text its status is checked against."""
         notes = []  # lines that apply to every meeting of the row
         extra = {}  # kind -> schedule lines that say more than the label
-        starts = {}  # kind -> start time
+        starts = {}  # kind -> start time, None when the row gives none
         for line in self._parse_lines(item):
+            if self.plain_label_re.match(line):
+                # A meeting named without a time, e.g. "Board meeting"
+                starts.setdefault(self._parse_kind(line, meeting_date), None)
+                continue
             segments = self._parse_schedule(line)
             if segments is None:
                 notes.append(line)
@@ -154,23 +160,29 @@ class OmahaMudSpider(CityScrapersSpider):
                 continue
             for label, start_time in segments:
                 kind = self._parse_kind(label, meeting_date)
-                if start_time is not None:
-                    # Keep the earliest time, e.g. 05-03-23 lists the hearing
-                    # and the committees at the same 8:15 a.m.
-                    starts[kind] = min(starts.get(kind, start_time), start_time)
+                # Keep the earliest time, e.g. 05-03-23 lists the hearing and
+                # the committees at the same 8:15 a.m.
+                known = [t for t in (starts.get(kind), start_time) if t]
+                starts[kind] = min(known) if known else None
                 if not self.plain_label_re.match(label):
                     extra.setdefault(kind, []).append(line)
         if not starts:
-            self.logger.warning("No start time for the %s meetings", meeting_date)
             starts["board"] = None
 
-        ordered = sorted(starts.items(), key=lambda kv: kv[1] or time(0, 0))
+        # Timed meetings in order, then any without a time, which never set
+        # another meeting's end
+        ordered = sorted(
+            starts.items(), key=lambda kv: (kv[1] is None, kv[1] or time(0, 0))
+        )
         for index, (kind, start_time) in enumerate(ordered):
             title, classification = self._kind_title(kind)
+            if start_time is None:
+                self.logger.warning("No start time for the %s %s", meeting_date, title)
             start = datetime.combine(meeting_date, start_time or time(0, 0))
+            next_start = ordered[index + 1][1] if index + 1 < len(ordered) else None
             end = None
-            if index + 1 < len(ordered) and start_time is not None:
-                end = datetime.combine(meeting_date, ordered[index + 1][1])
+            if start_time is not None and next_start is not None:
+                end = datetime.combine(meeting_date, next_start)
             own_lines = extra.get(kind, [])
             description = " ".join(notes + own_lines)
             meeting = Meeting(
@@ -192,14 +204,18 @@ class OmahaMudSpider(CityScrapersSpider):
             yield meeting, " ".join(own_lines + self._notes_about(kind, notes))
 
     def _notes_about(self, kind, notes):
-        """The notes a cancel word in them applies to for this meeting: those
-        that name it, or name no meeting at all. "Committee meetings are
-        cancelled" mustn't cancel the board meeting."""
+        """The note sentences a cancel word in them applies to for this
+        meeting: those that name it, or name no meeting at all. "The committee
+        meetings are cancelled. The board meeting will proceed." mustn't
+        cancel the board meeting."""
         about = []
         for note in notes:
-            named = [k for k, (_, _, kw) in self.kinds.items() if kw.search(note)]
-            if not named or kind in named:
-                about.append(note)
+            for sentence in self.sentence_re.split(note):
+                named = [
+                    k for k, (_, _, kw) in self.kinds.items() if kw.search(sentence)
+                ]
+                if not named or kind in named:
+                    about.append(sentence)
         return about
 
     def _parse_date(self, item):
