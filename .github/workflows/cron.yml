@@ -1,8 +1,9 @@
 name: Cron
 
+# GitHub runs this schedule as whoever last changed the cron value; a comment-only edit doesn't re-register it.
 on:
   schedule:
-    - cron: "1 6 * * *"
+    - cron: "3 6 * * *"
   workflow_dispatch:
 
 env:
